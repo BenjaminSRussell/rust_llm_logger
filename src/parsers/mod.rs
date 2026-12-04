@@ -75,3 +75,46 @@ pub fn parser_for(backend: BackendType) -> Box<dyn BackendStreamParser> {
         BackendType::Unknown => Box::new(PassthroughParser),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_and_json_content_types() {
+        assert_eq!(
+            detect_backend_type("application/x-ndjson"),
+            BackendType::Ollama
+        );
+        assert_eq!(
+            detect_backend_type("Application/JSON; charset=utf-8"),
+            BackendType::Json
+        );
+    }
+
+    #[test]
+    fn event_stream_depends_on_path() {
+        assert_eq!(
+            detect_backend("text/event-stream", "/v1/chat/completions"),
+            BackendType::OpenAI
+        );
+        assert_eq!(
+            detect_backend("text/event-stream", "/v1/messages"),
+            BackendType::Anthropic
+        );
+        assert_eq!(
+            detect_backend("text/event-stream", "/v1/messages/"),
+            BackendType::Anthropic
+        );
+        assert_eq!(
+            detect_backend_type("text/event-stream"),
+            BackendType::OpenAI
+        );
+    }
+
+    #[test]
+    fn unknown_content_type_falls_back_to_passthrough() {
+        assert_eq!(detect_backend_type("text/html"), BackendType::Unknown);
+        assert_eq!(detect_backend_type(""), BackendType::Unknown);
+    }
+}
