@@ -153,3 +153,64 @@ impl PromMetrics {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CallOutcome;
+
+    fn metric(model: &str, latency: u64) -> LLMMetrics {
+        LLMMetrics {
+            model: model.into(),
+            prompt: String::new(),
+            prompt_tokens: Some(3),
+            completion_tokens: Some(4),
+            latency_ms: latency,
+            ttft_ms: Some(1),
+            status: 200,
+            outcome: CallOutcome::Ok,
+            timestamp: String::new(),
+            estimated_cost_usd: Some(0.5),
+            trace_id: None,
+        }
+    }
+
+    #[test]
+    fn counters_accumulate_per_model() {
+        let p = PromMetrics::new();
+        p.observe(&metric("m1", 10));
+        p.observe(&metric("m1", 20));
+        p.observe(&metric("m2", 30));
+        let out = p.render();
+        assert!(
+            out.contains(r#"llm_prompt_tokens_total{model="m1"} 6"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"llm_completion_tokens_total{model="m2"} 4"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"llm_estimated_cost_usd_total{model="m1"} 1"#),
+            "{out}"
+        );
+        assert!(out.contains("llm_request_latency_ms_count 3"), "{out}");
+    }
+
+    #[test]
+    fn label_values_are_escaped() {
+        let bs = char::from(92u8); // a single backslash
+        assert_eq!(
+            esc(&format!("a\"b{bs}c\nd")),
+            format!("a{bs}\"b{bs}{bs}c{bs}nd")
+        );
+        let p = PromMetrics::new();
+        p.observe(&metric("we\"ird\nname", 1));
+        let out = p.render();
+        assert!(
+            out.contains(&format!("model=\"we{bs}\"ird{bs}nname\"")),
+            "{out}"
+        );
+        assert!(!out.contains("ird\nname"), "no raw newline inside a label");
+    }
+}
