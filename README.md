@@ -274,3 +274,12 @@ MIT
 ## Contributing
 
 Contributions welcome! Please open an issue or PR.
+
+## Development
+```bash
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo audit
+cargo test --all-targets      # includes tests/binary_e2e.rs: the real binary, raw-TCP upstream, SQLite, /metrics, gc
+cargo run --bin mock_server   # fake Ollama/OpenAI backend for manual runs
+cargo run --example send_request -- ollama   # one streaming request through the proxy (replaces the old curl scripts)
+```
+CI runs the same on Linux, macOS and Windows.
