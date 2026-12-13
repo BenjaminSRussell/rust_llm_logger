@@ -10,6 +10,20 @@ fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Percent-encodes a query value: every byte except RFC 3986 unreserved characters becomes `%XX`,
+/// so `&`, `#`, `+`, `%`, spaces and quotes survive the round trip through `?model=`.
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| "—".into())
 }
@@ -33,7 +47,7 @@ pub fn render(rows: &[CallRow], model_filter: Option<&str>) -> String {
                 "<tr class=\"{cls}\"><td>{ts}</td><td><a href=\"/?model={m_url}\">{m}</a></td><td>{st}</td><td>{oc}</td><td>{pt}</td><td>{ct}</td><td>{lat}</td><td>{tt}</td><td>{cost}</td><td><code>{tr}</code></td><td>{pr}</td></tr>",
                 cls = if r.outcome == "ok" { "ok" } else { "err" },
                 ts = esc(&r.ts),
-                m_url = esc(&r.model.replace(' ', "%20")),
+                m_url = esc(&url_encode(&r.model)),
                 m = esc(&r.model),
                 st = r.status,
                 oc = esc(&r.outcome),
@@ -89,5 +103,37 @@ mod tests {
         let html = render(&[row], Some("m"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>x"));
+    }
+
+    #[test]
+    fn model_filter_link_round_trips() {
+        let name = "a&b #c%+d\"<x>";
+        let row = CallRow {
+            ts: "t".into(),
+            model: name.into(),
+            prompt: "p".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            latency_ms: 1,
+            ttft_ms: None,
+            status: 200,
+            outcome: "ok".into(),
+            estimated_cost_usd: None,
+            trace_id: None,
+        };
+        let html = render(&[row], None);
+        let start = html.find("href=\"/?model=").expect("model link") + "href=\"".len();
+        let end = start + html[start..].find('"').expect("closing quote");
+        let href = &html[start..end];
+        // The href must be safe to drop into HTML and contain no raw query delimiters.
+        assert!(
+            !href.contains(['&', '#', ' ', '<', '>', '"', '\'']),
+            "{href}"
+        );
+        let uri: axum::http::Uri = href.parse().expect("valid uri");
+        let axum::extract::Query(q) =
+            axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+                .expect("query parses");
+        assert_eq!(q.get("model").map(String::as_str), Some(name));
     }
 }
