@@ -6,7 +6,7 @@
 //! - `llm_estimated_cost_usd_total{model}` counter
 //! - `llm_request_latency_ms` and `llm_ttft_ms` histograms
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::Mutex;
 
@@ -16,6 +16,15 @@ use crate::types::LLMMetrics;
 const BUCKETS_MS: &[f64] = &[
     10.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0,
 ];
+
+/// Most distinct `model` label values kept; later new models count as
+/// [`OTHER_MODEL_LABEL`]. Bounds memory and `/metrics` size, since the model
+/// name comes from the client's request body.
+pub const MAX_MODEL_LABELS: usize = 64;
+/// Longest `model` label value kept (bytes); longer names are truncated.
+pub const MAX_MODEL_LABEL_LEN: usize = 128;
+/// Label value that absorbs models past [`MAX_MODEL_LABELS`].
+pub const OTHER_MODEL_LABEL: &str = "other";
 
 #[derive(Default)]
 struct Histogram {
@@ -53,6 +62,8 @@ impl Histogram {
 
 #[derive(Default)]
 struct Inner {
+    /// Admitted model label values (at most [`MAX_MODEL_LABELS`]).
+    models: BTreeSet<String>,
     requests: BTreeMap<(String, String), u64>,
     prompt_tokens: BTreeMap<String, u64>,
     completion_tokens: BTreeMap<String, u64>,
@@ -72,6 +83,34 @@ fn esc(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Truncate to at most [`MAX_MODEL_LABEL_LEN`] bytes on a char boundary.
+fn truncate_label(model: &str) -> &str {
+    if model.len() <= MAX_MODEL_LABEL_LEN {
+        return model;
+    }
+    let mut end = MAX_MODEL_LABEL_LEN;
+    while !model.is_char_boundary(end) {
+        end -= 1;
+    }
+    &model[..end]
+}
+
+impl Inner {
+    /// Bounded label for `model`: known models keep their label, new ones are
+    /// admitted until the cap, and the rest fold into [`OTHER_MODEL_LABEL`].
+    fn model_label(&mut self, model: &str) -> String {
+        let name = truncate_label(model);
+        if self.models.contains(name) {
+            return name.to_string();
+        }
+        if self.models.len() < MAX_MODEL_LABELS {
+            self.models.insert(name.to_string());
+            return name.to_string();
+        }
+        OTHER_MODEL_LABEL.to_string()
+    }
+}
+
 impl PromMetrics {
     pub fn new() -> Self {
         Self::default()
@@ -79,17 +118,18 @@ impl PromMetrics {
 
     pub fn observe(&self, m: &LLMMetrics) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let model = g.model_label(&m.model);
         *g.requests
-            .entry((m.model.clone(), outcome_str(&m.outcome).to_string()))
+            .entry((model.clone(), outcome_str(&m.outcome).to_string()))
             .or_default() += 1;
         if let Some(p) = m.prompt_tokens {
-            *g.prompt_tokens.entry(m.model.clone()).or_default() += p as u64;
+            *g.prompt_tokens.entry(model.clone()).or_default() += p as u64;
         }
         if let Some(c) = m.completion_tokens {
-            *g.completion_tokens.entry(m.model.clone()).or_default() += c as u64;
+            *g.completion_tokens.entry(model.clone()).or_default() += c as u64;
         }
         if let Some(c) = m.estimated_cost_usd {
-            *g.cost.entry(m.model.clone()).or_default() += c;
+            *g.cost.entry(model).or_default() += c;
         }
         g.latency.observe(m.latency_ms as f64);
         if let Some(t) = m.ttft_ms {
@@ -212,5 +252,81 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("ird\nname"), "no raw newline inside a label");
+    }
+
+    fn series_with_prefix(out: &str, prefix: &str) -> usize {
+        out.lines().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    #[test]
+    fn distinct_models_are_capped_and_overflow_goes_to_other() {
+        let p = PromMetrics::new();
+        for i in 0..10_000 {
+            p.observe(&metric(&format!("model-{i}"), 1));
+        }
+        let out = p.render();
+        for prefix in [
+            "llm_requests_total{",
+            "llm_prompt_tokens_total{",
+            "llm_completion_tokens_total{",
+            "llm_estimated_cost_usd_total{",
+        ] {
+            let n = series_with_prefix(&out, prefix);
+            assert!(n <= MAX_MODEL_LABELS + 1, "{prefix}: {n} series");
+        }
+        let overflow = 10_000 - MAX_MODEL_LABELS;
+        assert!(
+            out.contains(&format!(
+                "llm_requests_total{{model=\"{OTHER_MODEL_LABEL}\",outcome=\"ok\"}} {overflow}"
+            )),
+            "overflow should land in other"
+        );
+        // A model admitted early keeps its own series.
+        assert!(out.contains(r#"llm_prompt_tokens_total{model="model-0"} 3"#));
+        // Total request count is preserved.
+        assert!(out.contains("llm_request_latency_ms_count 10000"));
+    }
+
+    #[test]
+    fn huge_model_name_does_not_create_huge_label() {
+        let p = PromMetrics::new();
+        let long = "x".repeat(1_000_000);
+        p.observe(&metric(&long, 1));
+        let out = p.render();
+        let longest = out.lines().map(str::len).max().unwrap_or(0);
+        assert!(
+            longest < MAX_MODEL_LABEL_LEN + 200,
+            "line of {longest} bytes"
+        );
+    }
+
+    #[test]
+    fn known_models_still_count_separately_after_cap() {
+        let p = PromMetrics::new();
+        p.observe(&metric("gpt-a", 1));
+        p.observe(&metric("gpt-b", 1));
+        for i in 0..(MAX_MODEL_LABELS * 2) {
+            p.observe(&metric(&format!("junk-{i}"), 1));
+        }
+        p.observe(&metric("gpt-a", 1));
+        p.observe(&metric("gpt-b", 1));
+        let out = p.render();
+        assert!(
+            out.contains(r#"llm_prompt_tokens_total{model="gpt-a"} 6"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"llm_prompt_tokens_total{model="gpt-b"} 6"#),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn truncation_respects_char_boundaries() {
+        let name = "é".repeat(MAX_MODEL_LABEL_LEN);
+        let p = PromMetrics::new();
+        p.observe(&metric(&name, 1));
+        let out = p.render();
+        assert!(out.contains("llm_prompt_tokens_total{model=\"é"), "{out}");
     }
 }
